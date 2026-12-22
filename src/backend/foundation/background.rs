@@ -6,6 +6,9 @@
 //! Each task carries its job in `taskDescription`, which survives relaunch.
 //! Resume data from a failed task is kept on disk per job and used when the
 //! job is enqueued again.
+//!
+//! A task's networks are fixed by its request, so a job is let onto more of
+//! them by cancelling its task and resuming it with a changed request.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -18,19 +21,24 @@ use std::time::Duration;
 use block2::{DynBlock, RcBlock};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
-use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol,
-    NSString, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDelegate,
-    NSURLSessionDownloadDelegate, NSURLSessionDownloadTask, NSURLSessionDownloadTaskResumeData,
-    NSURLSessionTask, NSURLSessionTaskDelegate, NSURLSessionTaskState,
+    NSArray, NSData, NSError, NSHTTPURLResponse, NSMutableArray, NSMutableCopying,
+    NSMutableDictionary, NSMutableURLRequest, NSNumber, NSObject, NSObjectProtocol,
+    NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString,
+    NSURL, NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLSessionDelegate, NSURLSessionDownloadDelegate, NSURLSessionDownloadTask,
+    NSURLSessionDownloadTaskResumeData, NSURLSessionTask, NSURLSessionTaskDelegate,
+    NSURLSessionTaskState,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::background::{BackgroundHandler, BackgroundJob, FinishedDownload, JobState, JobStatus};
+use crate::background::{
+    BackgroundHandler, BackgroundJob, FinishedDownload, JobNetwork, JobState, JobStatus,
+};
 use crate::client::download::DownloadResponse;
 use crate::{Error, Result};
 
@@ -90,9 +98,20 @@ impl SessionState {
         lock(&self.handler).clone()
     }
 
-    fn resume_path(&self, job: &str) -> PathBuf {
+    fn job_path(&self, job: &str, kind: &str) -> PathBuf {
         let name: String = job.bytes().map(|b| format!("{:02x}", b)).collect();
-        self.resume_dir.join(format!("{}.resume", name))
+        self.resume_dir.join(format!("{}.{}", name, kind))
+    }
+
+    fn resume_path(&self, job: &str) -> PathBuf {
+        self.job_path(job, "resume")
+    }
+
+    /// A file there means the job's task was cancelled only to be started
+    /// again for any network. It is on disk because the task's completion
+    /// may reach a later launch than the one that cancelled it.
+    fn widening_path(&self, job: &str) -> PathBuf {
+        self.job_path(job, "any-network")
     }
 
     fn save_resume_data(&self, job: &str, data: &[u8]) -> bool {
@@ -109,6 +128,16 @@ impl SessionState {
 
     fn drop_resume_data(&self, job: &str) {
         let _ = std::fs::remove_file(self.resume_path(job));
+    }
+
+    fn begin_widening(&self, job: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.resume_dir)?;
+        std::fs::write(self.widening_path(job), [])
+    }
+
+    /// Whether the job was being widened, which it then no longer is.
+    fn end_widening(&self, job: &str) -> bool {
+        std::fs::remove_file(self.widening_path(job)).is_ok()
     }
 }
 
@@ -210,12 +239,12 @@ define_class!(
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
         fn URLSession_task_didCompleteWithError(
             &self,
-            _session: &NSURLSession,
+            session: &NSURLSession,
             task: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
             if let Some(descriptor) = descriptor(task) {
-                self.completed(task, &descriptor.job, error);
+                self.completed(session, task, &descriptor.job, error);
             }
         }
     }
@@ -317,9 +346,16 @@ impl BackgroundDelegate {
         }
     }
 
-    fn completed(&self, task: &NSURLSessionTask, job: &str, error: Option<&NSError>) {
+    fn completed(
+        &self,
+        session: &NSURLSession,
+        task: &NSURLSessionTask,
+        job: &str,
+        error: Option<&NSError>,
+    ) {
         let state = &self.ivars().state;
         lock(&state.tasks).remove(job);
+        let widening = state.end_widening(job);
         let error_status = lock(&state.error_statuses).remove(&task.taskIdentifier());
 
         if lock(&state.cancelled).remove(job) {
@@ -331,7 +367,18 @@ impl BackgroundDelegate {
             return;
         }
 
-        let resumable = match error.and_then(resume_data) {
+        let resume_data = error.and_then(resume_data);
+        if widening
+            && error.is_some()
+            && let Some(again) = widened_task(session, task, resume_data.as_deref())
+        {
+            again.setTaskDescription(task.taskDescription().as_deref());
+            lock(&state.tasks).insert(job.to_string(), Retained::into_super(again.clone()));
+            again.resume();
+            return;
+        }
+
+        let resumable = match resume_data {
             Some(data) => state.save_resume_data(job, &data),
             None => false,
         };
@@ -370,6 +417,171 @@ fn resume_data(error: &NSError) -> Option<Vec<u8>> {
     let value = info.objectForKey(unsafe { NSURLSessionDownloadTaskResumeData })?;
     let data = value.downcast_ref::<NSData>()?;
     Some(data.to_vec())
+}
+
+/// Which networks `request` lets its task use.
+fn network_of(request: &NSURLRequest) -> JobNetwork {
+    if request.allowsExpensiveNetworkAccess() && request.allowsConstrainedNetworkAccess() {
+        JobNetwork::Any
+    } else {
+        JobNetwork::Unmetered
+    }
+}
+
+fn set_network(request: &NSMutableURLRequest, network: JobNetwork) {
+    let any = network == JobNetwork::Any;
+    request.setAllowsExpensiveNetworkAccess(any);
+    request.setAllowsConstrainedNetworkAccess(any);
+}
+
+/// A task that goes on from `resume_data`, or `None` if it cannot be made
+/// to keep to `network`. Resume data holds the interrupted task's request,
+/// which decides the new task's networks, and no API changes them, so they
+/// are changed in the data. That format is Foundation's own, which is why
+/// the task is asked what came of it.
+fn resumed_task(
+    session: &NSURLSession,
+    resume_data: &[u8],
+    network: JobNetwork,
+) -> Option<Retained<NSURLSessionDownloadTask>> {
+    let changed = resume_data_for(resume_data, network);
+    let data = NSData::with_bytes(changed.as_deref().unwrap_or(resume_data));
+    let task = session.downloadTaskWithResumeData(&data);
+    if task
+        .originalRequest()
+        .is_some_and(|request| network_of(&request) == network)
+    {
+        return Some(task);
+    }
+    tracing::warn!("resume data could not be moved to other networks; starting again");
+    task.cancel();
+    None
+}
+
+/// The task that replaces `task`, cancelled to be let onto any network: it
+/// goes on from `resume_data`, or else starts the same request again.
+fn widened_task(
+    session: &NSURLSession,
+    task: &NSURLSessionTask,
+    resume_data: Option<&[u8]>,
+) -> Option<Retained<NSURLSessionDownloadTask>> {
+    if let Some(data) = resume_data
+        && let Some(task) = resumed_task(session, data, JobNetwork::Any)
+    {
+        return Some(task);
+    }
+    let request = task.originalRequest()?.mutableCopy();
+    set_network(&request, JobNetwork::Any);
+    Some(session.downloadTaskWithRequest(&request))
+}
+
+type PropertyList = Retained<AnyObject>;
+
+fn property_list(data: &NSData) -> Option<PropertyList> {
+    unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            data,
+            NSPropertyListMutabilityOptions::MutableContainersAndLeaves,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()
+}
+
+fn property_list_data(list: &AnyObject) -> Option<Retained<NSData>> {
+    unsafe {
+        NSPropertyListSerialization::dataWithPropertyList_format_options_error(
+            list,
+            NSPropertyListFormat::BinaryFormat_v1_0,
+            0,
+        )
+    }
+    .ok()
+}
+
+/// The objects of a keyed archive.
+fn archived_objects(archive: &AnyObject) -> Option<Retained<NSMutableArray>> {
+    archive
+        .downcast_ref::<NSMutableDictionary>()?
+        .objectForKey(&NSString::from_str("$objects"))?
+        .downcast::<NSMutableArray>()
+        .ok()
+}
+
+/// `resume_data` with the requests in it changed to use `network`, or
+/// `None` if they do already or are not where they are looked for.
+///
+/// It is a keyed archive of a dictionary, which holds two requests, each a
+/// keyed archive again. An archived request gives each of its limits as a
+/// number: 1 allows the networks, 2 does not, and 0 was never set, which
+/// allows them.
+fn resume_data_for(resume_data: &[u8], network: JobNetwork) -> Option<Vec<u8>> {
+    const LIMITS: [&str; 2] = [
+        "allowsExpensiveNetworkAccess",
+        "allowsConstrainedNetworkAccess",
+    ];
+    autoreleasepool(|_| {
+        let archive = property_list(&NSData::with_bytes(resume_data))?;
+        let objects = archived_objects(&archive)?;
+        let data_key = NSString::from_str("NS.data");
+        let mut changed = false;
+        for index in 0..objects.count() {
+            let object = objects.objectAtIndex(index);
+            let wrapper = object.downcast_ref::<NSMutableDictionary>();
+            let data = match wrapper {
+                Some(wrapper) => wrapper
+                    .objectForKey(&data_key)
+                    .and_then(|data| data.downcast::<NSData>().ok()),
+                None => object.downcast_ref::<NSData>().map(|data| data.retain()),
+            };
+            let Some(request) = data.and_then(|data| property_list(&data)) else {
+                continue;
+            };
+            let Some(fields) = archived_objects(&request) else {
+                continue;
+            };
+            let mut changed_here = false;
+            for index in 0..fields.count() {
+                let field = fields.objectAtIndex(index);
+                let Some(field) = field.downcast_ref::<NSMutableDictionary>() else {
+                    continue;
+                };
+                for limit in LIMITS.map(NSString::from_str) {
+                    let Some(value) = field
+                        .objectForKey(&limit)
+                        .and_then(|value| value.downcast::<NSNumber>().ok())
+                    else {
+                        continue;
+                    };
+                    let refused = value.as_i64() == 2;
+                    if refused != (network == JobNetwork::Unmetered) {
+                        let value = if refused { 1 } else { 2 };
+                        unsafe {
+                            field.setObject_forKey(
+                                &NSNumber::new_i64(value),
+                                ProtocolObject::from_ref(&*limit),
+                            )
+                        };
+                        changed_here = true;
+                    }
+                }
+            }
+            if changed_here {
+                let data = property_list_data(&request)?;
+                match wrapper {
+                    Some(wrapper) => unsafe {
+                        wrapper.setObject_forKey(&data, ProtocolObject::from_ref(&*data_key))
+                    },
+                    None => objects.replaceObjectAtIndex_withObject(index, &data),
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        Some(property_list_data(&archive)?.to_vec())
+    })
 }
 
 /// Move the downloaded file to `destination`, returning its size.
@@ -520,6 +732,21 @@ fn is_pending(task: &NSURLSessionTask) -> bool {
     state == NSURLSessionTaskState::Running || state == NSURLSessionTaskState::Suspended
 }
 
+/// The bytes `task` has received, and the size it expects if it knows one.
+fn received(task: &NSURLSessionTask) -> (u64, Option<u64>) {
+    let total = u64::try_from(task.countOfBytesExpectedToReceive())
+        .ok()
+        .filter(|&total| total > 0);
+    (task.countOfBytesReceived().max(0) as u64, total)
+}
+
+/// Cancel `task` by producing resume data, which arrives with the
+/// cancellation error.
+fn cancel_for_resuming(task: &NSURLSessionDownloadTask) {
+    let ignore = RcBlock::new(|_: *mut NSData| {});
+    unsafe { task.cancelByProducingResumeData(&ignore) };
+}
+
 impl Session {
     /// Record tasks left from an earlier launch, so enqueue and cancel know
     /// them. Waits briefly for the delegate queue to answer; called on that
@@ -556,10 +783,12 @@ impl Session {
         autoreleasepool(|_| {
             // Resume data carries the original request, so a resumed job
             // keeps the URL and headers it was first enqueued with.
-            let task = match self.state.take_resume_data(&job.id) {
-                Some(data) => self
-                    .session
-                    .downloadTaskWithResumeData(&NSData::from_vec(data)),
+            let resumed = self
+                .state
+                .take_resume_data(&job.id)
+                .and_then(|data| resumed_task(&self.session, &data, job.network));
+            let task = match resumed {
+                Some(task) => task,
                 None => {
                     let url = NSURL::URLWithString(&NSString::from_str(job.url.as_str()))
                         .ok_or(Error::InvalidUrl)?;
@@ -572,10 +801,14 @@ impl Session {
                             &NSString::from_str(name.as_str()),
                         );
                     }
+                    if job.network != JobNetwork::Any {
+                        set_network(&request, job.network);
+                    }
                     self.session.downloadTaskWithRequest(&request)
                 }
             };
             task.setTaskDescription(Some(&NSString::from_str(&description)));
+            self.state.end_widening(&job.id);
             lock(&self.state.cancelled).remove(&job.id);
             lock(&self.state.tasks).insert(job.id.clone(), Retained::into_super(task.clone()));
             task.resume();
@@ -590,6 +823,37 @@ impl Session {
             autoreleasepool(|_| task.cancel());
         }
         self.state.drop_resume_data(job);
+        self.state.end_widening(job);
+    }
+
+    /// Cancel the job's task, for its completion to start it again for any
+    /// network (see [`SessionState::widening_path`]).
+    fn allow_any_network(&self, job: &str) -> Result<()> {
+        let Some(task) = lock(&self.state.tasks).get(job).cloned() else {
+            return Ok(());
+        };
+        autoreleasepool(|_| {
+            let held = task
+                .originalRequest()
+                .is_some_and(|request| network_of(&request) != JobNetwork::Any);
+            if held && let Some(task) = task.downcast_ref::<NSURLSessionDownloadTask>() {
+                self.state.begin_widening(job)?;
+                cancel_for_resuming(task);
+            }
+            Ok(())
+        })
+    }
+
+    /// Tell `handler` how far each pending job has got.
+    fn report_progress(&self, handler: &dyn BackgroundHandler) {
+        let tasks: Vec<_> = lock(&self.state.tasks)
+            .iter()
+            .filter(|(job, _)| !job.starts_with(CLIENT_JOB_PREFIX))
+            .map(|(job, task)| (job.clone(), received(task)))
+            .collect();
+        for (job, (downloaded, total)) in tasks {
+            handler.progress(&job, downloaded, total);
+        }
     }
 
     async fn jobs(&self) -> Result<Vec<JobStatus>> {
@@ -604,6 +868,7 @@ impl Session {
                 if !is_pending(&task) || descriptor.job.starts_with(CLIENT_JOB_PREFIX) {
                     continue;
                 }
+                let (downloaded, total) = received(&task);
                 jobs.push(JobStatus {
                     id: descriptor.job,
                     state: if task.state() == NSURLSessionTaskState::Running {
@@ -611,10 +876,11 @@ impl Session {
                     } else {
                         JobState::Waiting
                     },
-                    downloaded: task.countOfBytesReceived().max(0) as u64,
-                    total: u64::try_from(task.countOfBytesExpectedToReceive())
-                        .ok()
-                        .filter(|&total| total > 0),
+                    downloaded,
+                    total,
+                    network: task
+                        .originalRequest()
+                        .map_or(JobNetwork::Any, |request| network_of(&request)),
                 });
             }
             let _ = tx.send(jobs);
@@ -632,6 +898,7 @@ pub(crate) struct Downloads {
 impl Downloads {
     pub(crate) fn new(identifier: &str, handler: Arc<dyn BackgroundHandler>) -> Result<Self> {
         let session = session_for(identifier, Some(handler.clone()))?;
+        session.report_progress(handler.as_ref());
         Ok(Self { session, handler })
     }
 
@@ -648,6 +915,10 @@ impl Downloads {
     pub(crate) fn cancel(&self, job: &str) -> Result<()> {
         self.session.cancel(job);
         Ok(())
+    }
+
+    pub(crate) fn allow_any_network(&self, job: &str) -> Result<()> {
+        self.session.allow_any_network(job)
     }
 
     pub(crate) async fn jobs(&self) -> Result<Vec<JobStatus>> {
@@ -680,10 +951,7 @@ pub(crate) fn cancel_producing_resume_data(identifier: &str, job: &str) -> bool 
     let Some(task) = task.downcast_ref::<NSURLSessionDownloadTask>() else {
         return false;
     };
-    // The resume data also arrives with the cancellation error, where the
-    // delegate keeps it like any other.
-    let ignore = RcBlock::new(|_: *mut NSData| {});
-    autoreleasepool(|_| unsafe { task.cancelByProducingResumeData(&ignore) });
+    autoreleasepool(|_| cancel_for_resuming(task));
     true
 }
 
@@ -729,6 +997,7 @@ pub(crate) async fn execute_background_download(
         url,
         headers,
         destination: None,
+        network: JobNetwork::Any,
     })?;
 
     let result = rx.await;
@@ -750,5 +1019,108 @@ impl Drop for WaiterGuard {
             lock(&self.session.state.waiters).remove(&self.job);
             self.session.cancel(&self.job);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2::runtime::AnyClass;
+    use objc2::sel;
+
+    use super::*;
+
+    fn request(network: Option<JobNetwork>) -> Retained<NSMutableURLRequest> {
+        let url = NSURL::URLWithString(&NSString::from_str("http://example.invalid/f")).unwrap();
+        let request = NSMutableURLRequest::requestWithURL(&url);
+        if let Some(network) = network {
+            set_network(&request, network);
+        }
+        request
+    }
+
+    fn archive(object: &AnyObject) -> Retained<NSData> {
+        let archiver = AnyClass::get(c"NSKeyedArchiver").unwrap();
+        let data: Option<Retained<NSData>> = unsafe {
+            msg_send![
+                archiver,
+                archivedDataWithRootObject: object,
+                requiringSecureCoding: false,
+                error: std::ptr::null_mut::<*mut NSError>()
+            ]
+        };
+        data.unwrap()
+    }
+
+    fn unarchive(data: &NSData, class: &AnyClass) -> Retained<AnyObject> {
+        let unarchiver = AnyClass::get(c"NSKeyedUnarchiver").unwrap();
+        assert!(
+            unarchiver
+                .metaclass()
+                .responds_to(sel!(unarchiveObjectWithData:))
+        );
+        let object: Option<Retained<AnyObject>> =
+            unsafe { msg_send![unarchiver, unarchiveObjectWithData: data] };
+        let object = object.unwrap();
+        assert!(unsafe { msg_send![&object, isKindOfClass: class] });
+        object
+    }
+
+    /// Resume data as Foundation lays it out, for a task with `request`.
+    fn resume_data(request: &NSMutableURLRequest) -> Vec<u8> {
+        let fields: Retained<NSMutableDictionary> = NSMutableDictionary::new();
+        for (key, value) in [
+            ("NSURLSessionResumeCurrentRequest", archive(request)),
+            ("NSURLSessionResumeOriginalRequest", archive(request)),
+            (
+                "NSURLSessionResumeEntityTag",
+                NSData::with_bytes(b"not a property list"),
+            ),
+        ] {
+            let key = NSString::from_str(key);
+            unsafe { fields.setObject_forKey(&value, ProtocolObject::from_ref(&*key)) };
+        }
+        archive(&fields).to_vec()
+    }
+
+    /// The networks each request in `resume_data` may use.
+    fn networks(resume_data: &[u8]) -> [JobNetwork; 2] {
+        let fields = unarchive(
+            &NSData::with_bytes(resume_data),
+            AnyClass::get(c"NSDictionary").unwrap(),
+        );
+        let fields = fields.downcast_ref::<NSMutableDictionary>().unwrap();
+        [
+            "NSURLSessionResumeCurrentRequest",
+            "NSURLSessionResumeOriginalRequest",
+        ]
+        .map(|key| {
+            let data = fields.objectForKey(&NSString::from_str(key)).unwrap();
+            let request = unarchive(
+                data.downcast_ref::<NSData>().unwrap(),
+                AnyClass::get(c"NSURLRequest").unwrap(),
+            );
+            network_of(request.downcast_ref::<NSURLRequest>().unwrap())
+        })
+    }
+
+    #[test]
+    fn resume_data_moves_to_the_networks_asked_for() {
+        let held = resume_data(&request(Some(JobNetwork::Unmetered)));
+        assert_eq!(networks(&held), [JobNetwork::Unmetered; 2]);
+        let widened = resume_data_for(&held, JobNetwork::Any).unwrap();
+        assert_eq!(networks(&widened), [JobNetwork::Any; 2]);
+
+        let unset = resume_data(&request(None));
+        let narrowed = resume_data_for(&unset, JobNetwork::Unmetered).unwrap();
+        assert_eq!(networks(&narrowed), [JobNetwork::Unmetered; 2]);
+    }
+
+    #[test]
+    fn resume_data_that_needs_no_change_gets_none() {
+        for network in [None, Some(JobNetwork::Any)] {
+            let data = resume_data(&request(network));
+            assert_eq!(resume_data_for(&data, JobNetwork::Any), None);
+        }
+        assert_eq!(resume_data_for(b"no archive", JobNetwork::Any), None);
     }
 }

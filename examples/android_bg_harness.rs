@@ -12,7 +12,7 @@ mod harness {
     use std::sync::{Arc, Mutex};
 
     use frakt::background::{
-        BackgroundDownloads, BackgroundHandler, BackgroundJob, FinishedDownload,
+        BackgroundDownloads, BackgroundHandler, BackgroundJob, FinishedDownload, JobNetwork,
     };
     use jni::errors::LogErrorAndDefault;
     use jni::objects::{JClass, JObject, JString};
@@ -116,6 +116,7 @@ mod harness {
         _class: JClass<'local>,
         job: JString<'local>,
         url: JString<'local>,
+        unmetered: bool,
     ) -> JString<'local> {
         native(env, |env| {
             let job = string(env, &job);
@@ -124,9 +125,11 @@ mod harness {
                 let url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
                 let downloads = DOWNLOADS.lock().unwrap();
                 let downloads = downloads.as_ref().ok_or("not started")?;
-                downloads
-                    .enqueue(BackgroundJob::new(job.clone(), url))
-                    .map_err(|e| e.to_string())?;
+                let mut request = BackgroundJob::new(job.clone(), url);
+                if unmetered {
+                    request.network = JobNetwork::Unmetered;
+                }
+                downloads.enqueue(request).map_err(|e| e.to_string())?;
                 Ok(format!("enqueued {}", job))
             })();
             reply(env, result)
@@ -146,6 +149,26 @@ mod harness {
                 let downloads = downloads.as_ref().ok_or("not started")?;
                 downloads.cancel(&job).map_err(|e| e.to_string())?;
                 Ok(format!("cancelled {}", job))
+            })();
+            reply(env, result)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_nu_necessary_frakt_bgtest_Harness_allowAnyNetwork<'local>(
+        env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        job: JString<'local>,
+    ) -> JString<'local> {
+        native(env, |env| {
+            let job = string(env, &job);
+            let result = (|| {
+                let downloads = DOWNLOADS.lock().unwrap();
+                let downloads = downloads.as_ref().ok_or("not started")?;
+                downloads
+                    .allow_any_network(&job)
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("allowed {} any network", job))
             })();
             reply(env, result)
         })

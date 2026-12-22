@@ -47,6 +47,22 @@ use crate::backend::android::background as platform;
 #[cfg(all(feature = "backend-foundation", target_vendor = "apple"))]
 use crate::backend::foundation::background as platform;
 
+/// Which networks a job may use. The platform keeps to it for the job's
+/// whole life, whether or not the app is running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JobNetwork {
+    /// Any network, mobile data included.
+    #[default]
+    Any,
+    /// Only networks that cost nothing to use much of. On Apple platforms
+    /// that is neither an expensive network, such as mobile data or a
+    /// personal hotspot, nor one in Low Data Mode; on Android it is an
+    /// unmetered one. Without one the job waits, and a transfer under way
+    /// stops and goes on when there is one again.
+    Unmetered,
+}
+
 /// A download to hand to the platform.
 #[derive(Clone)]
 pub struct BackgroundJob {
@@ -62,6 +78,8 @@ pub struct BackgroundJob {
     /// [`FinishedDownload::destination`]. frakt does not move the file
     /// there itself.
     pub destination: Option<PathBuf>,
+    /// Which networks the job may use; any, unless set.
+    pub network: JobNetwork,
 }
 
 /// `Authorization`, cookies and other credential-bearing header values are
@@ -73,18 +91,20 @@ impl std::fmt::Debug for BackgroundJob {
             .field("url", &self.url)
             .field("headers", &crate::redact::RedactedHeaders(&self.headers))
             .field("destination", &self.destination)
+            .field("network", &self.network)
             .finish()
     }
 }
 
 impl BackgroundJob {
-    /// A job with no extra headers or destination.
+    /// A job with no extra headers or destination, for any network.
     pub fn new(id: impl Into<String>, url: Url) -> Self {
         Self {
             id: id.into(),
             url,
             headers: HeaderMap::new(),
             destination: None,
+            network: JobNetwork::Any,
         }
     }
 }
@@ -122,6 +142,7 @@ impl std::fmt::Debug for FinishedDownload<'_> {
 /// ended while the app was not running.
 pub trait BackgroundHandler: Send + Sync + 'static {
     /// Progress of a running job; `total` is the expected size if known.
+    /// Attaching also reports how far each pending job has got.
     fn progress(&self, job: &str, downloaded: u64, total: Option<u64>) {
         let _ = (job, downloaded, total);
     }
@@ -158,6 +179,8 @@ pub struct JobStatus {
     pub downloaded: u64,
     /// The expected size, if known.
     pub total: Option<u64>,
+    /// Which networks it may use.
+    pub network: JobNetwork,
 }
 
 /// Background downloads under one identifier.
@@ -180,7 +203,8 @@ impl BackgroundDownloads {
     }
 
     /// Start a job. If a job with this id failed resumably, the transfer
-    /// continues from where it stopped; if one is pending, this fails.
+    /// continues from where it stopped, on the networks this job may use;
+    /// if one is pending, this fails.
     pub fn enqueue(&self, job: BackgroundJob) -> Result<()> {
         self.inner.enqueue(job)
     }
@@ -189,6 +213,16 @@ impl BackgroundDownloads {
     /// delivered for it afterwards.
     pub fn cancel(&self, job: &str) -> Result<()> {
         self.inner.cancel(job)
+    }
+
+    /// Let a pending job that was held to [`JobNetwork::Unmetered`] use any
+    /// network from now on, keeping what it has downloaded. A job that is
+    /// not pending, or may use any network already, is left alone.
+    ///
+    /// On Android this waits for WorkManager's database, so call it off
+    /// the main thread.
+    pub fn allow_any_network(&self, job: &str) -> Result<()> {
+        self.inner.allow_any_network(job)
     }
 
     /// The pending jobs.

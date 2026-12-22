@@ -1,6 +1,6 @@
 [package]
 name = "frakt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Ergonomic platform HTTP client bindings for Rust"
 license = "MIT OR Apache-2.0"
@@ -84,6 +84,7 @@ objc2-foundation = { version = "0.3", default-features = false, optional = true,
     "NSHTTPCookie",
     "NSHTTPCookieStorage",
     "NSURLCache",
+    "NSPropertyList",
     "NSValue",
 ] }
 objc2-security = { version = "0.3", default-features = false, optional = true, features = [

@@ -3,6 +3,8 @@
 # it. Usage: examples/ios_background/run.sh <simulator udid>
 # Then drive it with:
 #   xcrun simctl launch <udid> se.brendan.frakt.bgharness enqueue <job> <url>
+#   xcrun simctl launch <udid> se.brendan.frakt.bgharness enqueue-unmetered <job> <url>
+#   xcrun simctl launch <udid> se.brendan.frakt.bgharness allow-any-network <job>
 #   xcrun simctl launch <udid> se.brendan.frakt.bgharness attach
 #   xcrun simctl launch <udid> se.brendan.frakt.bgharness jobs
 #   xcrun simctl launch <udid> se.brendan.frakt.bgharness cancel <job>

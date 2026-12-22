@@ -9,9 +9,14 @@
 #    not continue until the app is started again; then it resumes.
 # 3. A 404 is reported as a failure that is not resumable, and a cancelled
 #    job is listed while pending, then disappears with its files.
+# 4. A job held to unmetered networks stops when the device is left with a
+#    metered one, and carries on from the same byte once any network is
+#    allowed.
 #
 # Needs ANDROID_HOME, ANDROID_NDK_HOME and cargo-ndk. The test
-# server runs on this machine; the emulator reaches it as 10.0.2.2.
+# server runs on this machine; the emulator reaches it as 10.0.2.2. Step 4
+# turns the device's Wi-Fi off and on, and needs mobile data to be left,
+# which an emulator has.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -32,9 +37,9 @@ cargo build --release --example test_server
 "$ADB" shell pm clear "$PKG"
 
 LOG=$(mktemp)
-target/release/examples/test_server serve kill1 force1 >"$LOG" &
+target/release/examples/test_server serve kill1 force1 wifi1 >"$LOG" &
 SERVER=$!
-trap 'kill $SERVER' EXIT
+trap 'kill $SERVER; "$ADB" shell svc wifi enable' EXIT
 sleep 1
 BASE=$(head -1 "$LOG" | sed 's/127.0.0.1/10.0.2.2/')
 
@@ -131,3 +136,31 @@ app --es action jobs
 echo "files left for doomed: $("$ADB" shell "run-as $PKG sh -c 'ls files/frakt-background/*/ | grep $(hexid doomed) || echo none'")"
 echo "events:"
 events
+
+echo "== 4. a job held to unmetered networks"
+app --es action enqueue --es job wifi1 --ez unmetered true \
+    --es url "'$BASE/bytes?len=$LEN&seed=6&rate=$RATE&id=wifi1'"
+sleep 6
+echo "on Wi-Fi: $(status "$(hexid wifi1)")"
+"$ADB" shell svc wifi disable
+sleep 20
+held=$(status "$(hexid wifi1)")
+echo "20 s after Wi-Fi went: $held"
+sleep 5
+if [ "$held" != "$(status "$(hexid wifi1)")" ]; then
+    echo "the job went on over mobile data" >&2
+    exit 1
+fi
+app --es action jobs
+app --es action allow-any-network --es job wifi1
+for _ in $(seq 1 120); do
+    events | grep -q '"job":"wifi1"' && break
+    sleep 1
+done
+"$ADB" shell svc wifi enable
+"$ADB" logcat -d -s FraktHarness:I | tail -4
+echo "requests, the last of them for the rest of the file:"
+grep "id=wifi1" "$LOG"
+echo "events:"
+events | grep '"job":"wifi1"'
+echo "expected BLAKE3: $(target/release/examples/test_server hash 6 $LEN)"

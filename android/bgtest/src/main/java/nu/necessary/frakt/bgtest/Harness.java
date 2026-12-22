@@ -12,7 +12,9 @@ final class Harness {
 
     static native String start(Context context, String identifier, String filesDir);
 
-    static native String enqueue(String job, String url);
+    static native String enqueue(String job, String url, boolean unmetered);
+
+    static native String allowAnyNetwork(String job);
 
     static native String cancel(String job);
 

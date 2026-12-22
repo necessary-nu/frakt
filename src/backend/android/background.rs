@@ -9,7 +9,9 @@
 //!
 //! Each job's state lives in files in the app's storage, which the worker
 //! writes and this module reads: a JSON status, the partial download and
-//! its If-Range validator, and the finished file. Events are delivered by
+//! its If-Range validator, and the finished file. What the job asks for is
+//! in a JSON file beside them, which only enqueueing it and letting it onto
+//! other networks write. Events are delivered by
 //! reading them, at [`Downloads::new`] for jobs that ended while the
 //! process was not running, and every half second while it lives.
 //!
@@ -46,13 +48,16 @@ use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use jni::objects::{JClass, JObject, JValue};
+use jni::strings::JNIStr;
 use jni::{Env, jni_sig, jni_str};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 use url::Url;
 
 use super::callback::{java_error, java_string};
-use crate::background::{BackgroundHandler, BackgroundJob, FinishedDownload, JobState, JobStatus};
+use crate::background::{
+    BackgroundHandler, BackgroundJob, FinishedDownload, JobNetwork, JobState, JobStatus,
+};
 use crate::{Error, Result};
 
 const HELPER: &str = "nu.necessary.frakt.background.FraktBackground";
@@ -81,6 +86,14 @@ struct Status {
     http_status: u16,
     #[serde(default)]
     resumable: bool,
+}
+
+/// The part of a job's request file that is read here, as `JobFiles` in
+/// frakt-background writes it.
+#[derive(Debug, Default, Deserialize)]
+struct Request {
+    #[serde(default)]
+    unmetered: bool,
 }
 
 impl Status {
@@ -116,6 +129,21 @@ impl Shared {
 
     fn read_status(&self, path: &Path) -> Option<Status> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    /// Which networks a job may use; any, if its request cannot be read, as
+    /// for a job an older worker enqueued.
+    fn network(&self, id: &str) -> JobNetwork {
+        let path = self.directory.join(format!("{}.request", file_key(id)));
+        let request: Request = std::fs::read(path)
+            .ok()
+            .and_then(|request| serde_json::from_slice(&request).ok())
+            .unwrap_or_default();
+        if request.unmetered {
+            JobNetwork::Unmetered
+        } else {
+            JobNetwork::Any
+        }
     }
 
     fn statuses(&self) -> Vec<(PathBuf, Status)> {
@@ -215,7 +243,7 @@ impl Shared {
     /// handler left it in place.
     fn forget(&self, status_path: &Path, id: &str) {
         let key = file_key(id);
-        for suffix in ["part", "resume", "download"] {
+        for suffix in ["part", "resume", "download", "request"] {
             let _ = std::fs::remove_file(self.directory.join(format!("{}.{}", key, suffix)));
         }
         let _ = std::fs::remove_file(status_path);
@@ -326,7 +354,7 @@ impl Downloads {
                 .call_static_method(
                     helper,
                     jni_str!("enqueue"),
-                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;"),
                     &[
                         JValue::Object(context),
                         JValue::Object(&identifier),
@@ -334,6 +362,7 @@ impl Downloads {
                         JValue::Object(&url),
                         JValue::Object(&headers),
                         JValue::Object(&destination),
+                        JValue::Bool(job.network == JobNetwork::Unmetered),
                     ],
                 )
                 .and_then(|v| v.l())
@@ -350,24 +379,7 @@ impl Downloads {
     }
 
     pub(crate) fn cancel(&self, job: &str) -> Result<()> {
-        let failure = with_helper(|env, context, helper| {
-            let identifier = new_string(env, Some(&self.identifier))?;
-            let id = new_string(env, Some(job))?;
-            let failure = env
-                .call_static_method(
-                    helper,
-                    jni_str!("cancel"),
-                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
-                    &[
-                        JValue::Object(context),
-                        JValue::Object(&identifier),
-                        JValue::Object(&id),
-                    ],
-                )
-                .and_then(|v| v.l())
-                .map_err(|e| java_error(env, "FraktBackground.cancel", e))?;
-            Ok(java_string(env, &failure))
-        })?;
+        let failure = self.call_with_job(jni_str!("cancel"), job)?;
         self.shared
             .reported
             .lock()
@@ -380,6 +392,39 @@ impl Downloads {
                 job, failure
             ))),
         }
+    }
+
+    pub(crate) fn allow_any_network(&self, job: &str) -> Result<()> {
+        match self.call_with_job(jni_str!("allowAnyNetwork"), job)? {
+            None => Ok(()),
+            Some(failure) => Err(Error::Internal(format!(
+                "Could not let {} use any network: {}",
+                job, failure
+            ))),
+        }
+    }
+
+    /// Call a method of `FraktBackground` that takes a context, the
+    /// identifier and a job, and returns why it failed, or null.
+    fn call_with_job(&self, method: &'static JNIStr, job: &str) -> Result<Option<String>> {
+        with_helper(|env, context, helper| {
+            let identifier = new_string(env, Some(&self.identifier))?;
+            let id = new_string(env, Some(job))?;
+            let failure = env
+                .call_static_method(
+                    helper,
+                    method,
+                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    &[
+                        JValue::Object(context),
+                        JValue::Object(&identifier),
+                        JValue::Object(&id),
+                    ],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| java_error(env, "FraktBackground", e))?;
+            Ok(java_string(env, &failure))
+        })
     }
 
     pub(crate) async fn jobs(&self) -> Result<Vec<JobStatus>> {
@@ -396,6 +441,7 @@ impl Downloads {
                 },
                 downloaded: status.downloaded,
                 total: status.total(),
+                network: self.shared.network(&status.id),
                 id: status.id,
             })
             .collect())
@@ -586,5 +632,12 @@ mod tests {
             serde_json::from_str(r#"{"id":"j","state":"waiting","total":-1}"#).unwrap();
         assert!(waiting.pending());
         assert_eq!(waiting.total(), None);
+    }
+
+    #[test]
+    fn requests_parse_as_the_helper_writes_them() {
+        let request: Request =
+            serde_json::from_str(r#"{"url":"http://x/","headers":"[]","unmetered":true}"#).unwrap();
+        assert!(request.unmetered);
     }
 }
