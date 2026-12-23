@@ -168,6 +168,7 @@ mod tests {
                     url: url::Url::parse("http://example.invalid/").unwrap(),
                     headers: headers.clone(),
                     destination: None,
+                    network: crate::background::JobNetwork::Any,
                 }
             ),
         ];

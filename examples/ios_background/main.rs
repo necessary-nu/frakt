@@ -1,7 +1,8 @@
 //! An iOS app that drives `frakt::background`, for checking background
 //! downloads in the simulator; `run.sh` next to this file builds and
 //! installs it. The launch arguments say what to do (`enqueue <job> <url>`,
-//! `attach`, `jobs`, `cancel <job>`), and every event is appended as a JSON
+//! `enqueue-unmetered <job> <url>`, `allow-any-network <job>`, `attach`,
+//! `jobs`, `cancel <job>`), and every event is appended as a JSON
 //! line to `Documents/events.log` in the app's data container, with finished
 //! files copied next to it.
 
@@ -25,7 +26,7 @@ mod app {
 
     use block2::DynBlock;
     use frakt::background::{
-        BackgroundDownloads, BackgroundHandler, BackgroundJob, FinishedDownload,
+        BackgroundDownloads, BackgroundHandler, BackgroundJob, FinishedDownload, JobNetwork,
     };
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
@@ -135,6 +136,7 @@ mod app {
                 "jobs": jobs.map(|jobs| jobs.iter().map(|job| serde_json::json!({
                     "id": job.id, "state": format!("{:?}", job.state),
                     "downloaded": job.downloaded, "total": job.total,
+                    "network": format!("{:?}", job.network),
                 })).collect::<Vec<_>>()).map_err(|e| e.to_string()).unwrap_or_default(),
             }));
         });
@@ -145,8 +147,11 @@ mod app {
         log(serde_json::json!({ "event": "launched", "args": args }));
         let downloads = downloads();
         match args.first().map(String::as_str) {
-            Some("enqueue") => {
-                let job = BackgroundJob::new(args[1].clone(), args[2].parse().unwrap());
+            Some(action @ ("enqueue" | "enqueue-unmetered")) => {
+                let mut job = BackgroundJob::new(args[1].clone(), args[2].parse().unwrap());
+                if action == "enqueue-unmetered" {
+                    job.network = JobNetwork::Unmetered;
+                }
                 let result = downloads.enqueue(job);
                 log(serde_json::json!({
                     "event": "enqueued", "job": args[1], "result": format!("{:?}", result),
@@ -195,6 +200,12 @@ mod app {
                         }),
                     });
                 });
+            }
+            Some("allow-any-network") => {
+                let result = downloads.allow_any_network(&args[1]);
+                log(serde_json::json!({
+                    "event": "allowed", "job": args[1], "result": format!("{:?}", result),
+                }));
             }
             Some("cancel") => {
                 let result = downloads.cancel(&args[1]);

@@ -16,6 +16,8 @@ import org.json.JSONObject;
  *
  * <ul>
  *   <li>{@code <key>.json}: the status frakt reads (state, progress, result).
+ *   <li>{@code <key>.request}: what the job asks for, from which its work
+ *       can be described again. Only {@link FraktBackground} writes it.
  *   <li>{@code <key>.part}: the bytes downloaded so far.
  *   <li>{@code <key>.resume}: the URL and validators the partial file was
  *       downloaded with, for If-Range.
@@ -27,6 +29,7 @@ import org.json.JSONObject;
  */
 final class JobFiles {
     final File status;
+    final File request;
     final File part;
     final File resume;
     final File done;
@@ -34,6 +37,7 @@ final class JobFiles {
     JobFiles(File directory, String job) {
         String key = hex(job);
         status = new File(directory, key + ".json");
+        request = new File(directory, key + ".request");
         part = new File(directory, key + ".part");
         resume = new File(directory, key + ".resume");
         done = new File(directory, key + ".download");
@@ -51,6 +55,10 @@ final class JobFiles {
         return read(status);
     }
 
+    JSONObject readRequest() {
+        return read(request);
+    }
+
     JSONObject readResume() {
         return read(resume);
     }
@@ -59,12 +67,17 @@ final class JobFiles {
         write(status, value);
     }
 
+    void writeRequest(JSONObject value) throws IOException {
+        write(request, value);
+    }
+
     void writeResume(JSONObject value) throws IOException {
         write(resume, value);
     }
 
     void deleteAll() {
         status.delete();
+        request.delete();
         part.delete();
         resume.delete();
         done.delete();

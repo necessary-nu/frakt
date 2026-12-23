@@ -164,6 +164,24 @@ Reqwest backend it is a resumable download:
   detached helper process for each download instead: the program's own
   executable, started again. It keeps downloading after the program exits.
 
+An app that has to be told of downloads that end while it is not running, on
+iOS and Android, attaches to them at every launch with
+`frakt::background::BackgroundDownloads`. Its jobs use any network unless
+they say otherwise:
+
+```rust
+let mut job = BackgroundJob::new("se.drb", url);
+job.network = JobNetwork::Unmetered;
+downloads.enqueue(job)?;
+
+// Later, if the person asks for it on mobile data after all. What is already
+// downloaded is kept.
+downloads.allow_any_network("se.drb")?;
+```
+
+An unmetered job waits while the only network is expensive or constrained
+(iOS), or metered (Android).
+
 ### WebSocket
 
 ```rust
