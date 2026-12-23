@@ -1,0 +1,26 @@
+// Built by https://ci.necessary.nu on every push.
+//
+// tests/integration_tests.rs is left out: it talks to httpbin.org, so it
+// fails whenever that site does. The other tests run their own servers.
+build_timeout 3600
+
+steps (
+    {
+        key linux
+        label "linux: reqwest backend"
+        agents {
+            queue linux
+        }
+        timeout 1800
+        exec (cargo test --locked --no-fail-fast --lib --examples --test background --test background_helper --test transfers --test websocket)
+    }
+    {
+        key windows
+        label "windows: WinHTTP and reqwest backends"
+        agents {
+            queue windows
+        }
+        timeout 1800
+        exec (cargo test --locked --no-fail-fast --features backend-winhttp --lib --examples --test background --test transfers --test websocket)
+    }
+)
