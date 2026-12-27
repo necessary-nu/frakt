@@ -154,7 +154,8 @@ public final class FraktBackground {
                 .cancelUniqueWork(workName(identifier, job))
                 .getResult()
                 .get();
-            new JobFiles(jobDirectory(context, identifier), job).deleteAll();
+            FraktDownloadWorker.deleteWhenIdle(
+                new JobFiles(jobDirectory(context, identifier), job));
             return null;
         } catch (Exception e) {
             return e.toString();

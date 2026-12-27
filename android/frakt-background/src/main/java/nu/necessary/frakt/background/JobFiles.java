@@ -1,5 +1,6 @@
 package nu.necessary.frakt.background;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -85,16 +86,13 @@ final class JobFiles {
 
     private static JSONObject read(File file) {
         try (InputStream in = new FileInputStream(file)) {
-            byte[] bytes = new byte[(int) file.length()];
-            int read = 0;
-            while (read < bytes.length) {
-                int n = in.read(bytes, read, bytes.length - read);
-                if (n < 0) {
-                    break;
-                }
-                read += n;
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int n;
+            while ((n = in.read(buffer)) >= 0) {
+                out.write(buffer, 0, n);
             }
-            return new JSONObject(new String(bytes, 0, read, StandardCharsets.UTF_8));
+            return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
         } catch (IOException | JSONException e) {
             return null;
         }

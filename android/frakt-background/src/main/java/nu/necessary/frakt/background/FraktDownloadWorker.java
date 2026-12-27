@@ -1,9 +1,12 @@
 package nu.necessary.frakt.background;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -21,8 +24,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -37,6 +43,19 @@ public final class FraktDownloadWorker extends Worker {
     private static final int MAX_ATTEMPTS = 5;
     private static final long PROGRESS_INTERVAL_MS = 500;
     private static final String CHANNEL = "frakt-background";
+    private static final String FOREGROUND_SERVICE =
+        "androidx.work.impl.foreground.SystemForegroundService";
+
+    private static final class JobLock {
+        final ReentrantLock lock = new ReentrantLock();
+        int waiters;
+    }
+
+    /** Per-job locks so only one worker writes a job's files at a time. */
+    private static final Map<String, JobLock> LOCKS = new HashMap<>();
+
+    private final Object connectionLock = new Object();
+    private HttpURLConnection activeConnection;
 
     /** A failure that retrying cannot fix, such as a 404. */
     private static final class PermanentFailure extends Exception {
@@ -52,6 +71,21 @@ public final class FraktDownloadWorker extends Worker {
         super(context, parameters);
     }
 
+    @Override
+    public void onStopped() {
+        HttpURLConnection connection;
+        synchronized (connectionLock) {
+            connection = activeConnection;
+            activeConnection = null;
+        }
+        if (connection != null) {
+            // Unblock any connect or read immediately (for example, on Android 9
+            // when Wi-Fi becomes metered mid-transfer), off the caller's thread
+            // because onStopped() may run on the main thread.
+            disconnectAsync(connection);
+        }
+    }
+
     @NonNull
     @Override
     public Result doWork() {
@@ -62,47 +96,192 @@ public final class FraktDownloadWorker extends Worker {
         if (identifier == null || job == null || url == null) {
             return Result.failure();
         }
+        if (isStopped()) {
+            return Result.retry();
+        }
         JobFiles files =
             new JobFiles(FraktBackground.jobDirectory(getApplicationContext(), identifier), job);
-        JSONObject status = files.readStatus();
-        if (status == null) {
+        if (files.readStatus() == null) {
             // The job was cancelled, which deletes its status.
             return Result.failure();
         }
 
-        try {
-            setForegroundAsync(foregroundInfo(job, url)).get();
-        } catch (Exception e) {
-            // From Android 12, starting a foreground service from the
-            // background can be refused; the download still runs, as
-            // ordinary work.
+        // An app may leave the service out of its manifest or disable it.
+        // Calling setForegroundAsync() then would still leave WorkManager
+        // counting this work as in the foreground, where it ignores every
+        // request to stop it, such as when its network goes or becomes metered.
+        if (hasForegroundService(getApplicationContext())) {
+            try {
+                setForegroundAsync(foregroundInfo(job, url)).get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                if (isStopped()) {
+                    return Result.retry();
+                }
+            } catch (Exception e) {
+                // From Android 12, starting a foreground service from the
+                // background can be refused; the download still runs, as
+                // ordinary work.
+            }
         }
 
+        String lockKey = files.part.getAbsolutePath();
+        // WorkManager can start this job again before a stopped run of it
+        // has left download(), and both would write the same files.
+        JobLock lock = acquireJobLock(lockKey);
         try {
-            download(files, status, url, input.getString(FraktBackground.KEY_HEADERS));
-            return Result.success();
-        } catch (PermanentFailure e) {
-            files.part.delete();
-            files.resume.delete();
-            fail(files, status, e.getMessage(), e.httpStatus, false);
-            return Result.failure();
-        } catch (IOException | JSONException e) {
             if (isStopped()) {
                 return Result.retry();
             }
-            boolean resumable = files.part.exists() && files.resume.exists();
-            if (getRunAttemptCount() + 1 < MAX_ATTEMPTS) {
-                try {
-                    status.put("state", "waiting");
-                    status.put("error", String.valueOf(e));
-                    files.writeStatus(status);
-                } catch (IOException | JSONException ignored) {
-                    // The next attempt rewrites the status.
-                }
-                return Result.retry();
+            JSONObject status = files.readStatus();
+            if (status == null) {
+                // The job was cancelled while waiting for a previous run to exit.
+                return Result.failure();
             }
-            fail(files, status, String.valueOf(e), 0, resumable);
-            return Result.failure();
+            if ("succeeded".equals(status.optString("state"))) {
+                return Result.success();
+            }
+            try {
+                download(files, status, url, input.getString(FraktBackground.KEY_HEADERS));
+                return Result.success();
+            } catch (PermanentFailure e) {
+                if (isStopped()) {
+                    return Result.retry();
+                }
+                files.part.delete();
+                files.resume.delete();
+                fail(files, status, e.getMessage(), e.httpStatus, false);
+                return Result.failure();
+            } catch (IOException | JSONException e) {
+                if (isStopped()) {
+                    return Result.retry();
+                }
+                boolean resumable = files.part.exists() && files.resume.exists();
+                if (getRunAttemptCount() + 1 < MAX_ATTEMPTS) {
+                    try {
+                        status.put("state", "waiting");
+                        status.put("error", String.valueOf(e));
+                        files.writeStatus(status);
+                    } catch (IOException | JSONException ignored) {
+                        // The next attempt rewrites the status.
+                    }
+                    return Result.retry();
+                }
+                fail(files, status, String.valueOf(e), 0, resumable);
+                return Result.failure();
+            } catch (RuntimeException e) {
+                if (isStopped()) {
+                    return Result.retry();
+                }
+                throw e;
+            }
+        } finally {
+            releaseJobLock(lockKey, lock);
+        }
+    }
+
+    /** Whether the app declares an enabled WorkManager foreground service we may start. */
+    static boolean hasForegroundService(Context context) {
+        PackageManager pm = context.getPackageManager();
+        ComponentName service = new ComponentName(context, FOREGROUND_SERVICE);
+        ServiceInfo info;
+        try {
+            info = pm.getServiceInfo(service, 0);
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+        int state = pm.getComponentEnabledSetting(service);
+        boolean enabled = state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+            ? info.enabled
+            : state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+        if (!enabled) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 28
+            && context.checkSelfPermission(Manifest.permission.FOREGROUND_SERVICE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 34
+            && context.getApplicationInfo().targetSdkVersion >= 34) {
+            if (context.checkSelfPermission(Manifest.permission.FOREGROUND_SERVICE_DATA_SYNC)
+                != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+            if ((info.getForegroundServiceType()
+                & ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static JobLock acquireJobLock(String key) {
+        JobLock entry;
+        synchronized (LOCKS) {
+            entry = LOCKS.get(key);
+            if (entry == null) {
+                entry = new JobLock();
+                LOCKS.put(key, entry);
+            }
+            entry.waiters++;
+        }
+        entry.lock.lock();
+        return entry;
+    }
+
+    private static void releaseJobLock(String key, JobLock entry) {
+        entry.lock.unlock();
+        synchronized (LOCKS) {
+            if (LOCKS.get(key) == entry && --entry.waiters == 0) {
+                LOCKS.remove(key);
+            }
+        }
+    }
+
+    /** Wait briefly for any stopped worker on {@code files} to exit, then delete its files. */
+    static void deleteWhenIdle(JobFiles files) {
+        String key = files.part.getAbsolutePath();
+        JobLock entry;
+        synchronized (LOCKS) {
+            entry = LOCKS.get(key);
+            if (entry == null) {
+                entry = new JobLock();
+                LOCKS.put(key, entry);
+            }
+            entry.waiters++;
+        }
+        boolean locked = false;
+        try {
+            locked = entry.lock.tryLock(5, TimeUnit.SECONDS);
+            files.deleteAll();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            files.deleteAll();
+        } finally {
+            if (locked) {
+                entry.lock.unlock();
+            }
+            synchronized (LOCKS) {
+                if (LOCKS.get(key) == entry && --entry.waiters == 0) {
+                    LOCKS.remove(key);
+                }
+            }
+        }
+    }
+
+    private static void disconnectAsync(HttpURLConnection connection) {
+        Thread thread = new Thread(() -> disconnectQuietly(connection), "frakt-disconnect");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static void disconnectQuietly(HttpURLConnection connection) {
+        try {
+            connection.disconnect();
+        } catch (Exception ignored) {
+            // Disconnecting concurrently with a stopped read can race inside
+            // the platform's HttpURLConnection implementation.
         }
     }
 
@@ -132,6 +311,12 @@ public final class FraktDownloadWorker extends Worker {
         }
 
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        synchronized (connectionLock) {
+            if (isStopped()) {
+                throw new IOException("stopped");
+            }
+            activeConnection = connection;
+        }
         try {
             connection.setConnectTimeout(30_000);
             connection.setReadTimeout(60_000);
@@ -150,8 +335,14 @@ public final class FraktDownloadWorker extends Worker {
                 connection.setRequestProperty("Range", "bytes=" + have + "-");
                 connection.setRequestProperty("If-Range", validator);
             }
+            if (isStopped()) {
+                throw new IOException("stopped");
+            }
 
             int code = connection.getResponseCode();
+            if (isStopped()) {
+                throw new IOException("stopped");
+            }
             boolean append;
             long total;
             if (code == HttpURLConnection.HTTP_PARTIAL && have > 0) {
@@ -167,7 +358,7 @@ public final class FraktDownloadWorker extends Worker {
             } else if (code == HttpURLConnection.HTTP_OK) {
                 append = false;
                 have = 0;
-                total = connection.getContentLengthLong();
+                total = contentLength(connection);
             } else if (code == 416 && have > 0) {
                 long[] range = contentRange(connection.getHeaderField("Content-Range"));
                 if (range != null && range[2] == have) {
@@ -205,6 +396,9 @@ public final class FraktDownloadWorker extends Worker {
                  OutputStream out = new FileOutputStream(files.part, append)) {
                 int n;
                 while ((n = in.read(buffer)) >= 0) {
+                    if (isStopped()) {
+                        throw new IOException("stopped");
+                    }
                     out.write(buffer, 0, n);
                     downloaded += n;
                     long now = SystemClock.elapsedRealtime();
@@ -222,12 +416,20 @@ public final class FraktDownloadWorker extends Worker {
                     }
                 }
             }
+            if (isStopped()) {
+                throw new IOException("stopped");
+            }
             if (total >= 0 && downloaded != total) {
                 throw new IOException("connection closed after " + downloaded + " of " + total + " bytes");
             }
             finish(files, status, connection, code, downloaded);
         } finally {
-            connection.disconnect();
+            synchronized (connectionLock) {
+                if (activeConnection == connection) {
+                    activeConnection = null;
+                }
+            }
+            disconnectQuietly(connection);
         }
     }
 
@@ -269,6 +471,21 @@ public final class FraktDownloadWorker extends Worker {
             return etag;
         }
         return connection.getHeaderField("Last-Modified");
+    }
+
+    private static long contentLength(HttpURLConnection connection) {
+        if (Build.VERSION.SDK_INT >= 24) {
+            return connection.getContentLengthLong();
+        }
+        String value = connection.getHeaderField("Content-Length");
+        if (value == null) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /** {first, last, total} from a Content-Range, with total -1 if "*". */

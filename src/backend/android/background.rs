@@ -25,8 +25,11 @@
 //! - Its manifest adds the INTERNET, ACCESS_NETWORK_STATE,
 //!   FOREGROUND_SERVICE and FOREGROUND_SERVICE_DATA_SYNC permissions and
 //!   declares WorkManager's foreground service with the `dataSync` type.
-//!   On Android 13 and later the app must also hold POST_NOTIFICATIONS for
-//!   the progress notification to be shown; the download runs without it.
+//!   An app that removes or disables `SystemForegroundService` (or its
+//!   foreground service permissions) runs downloads as ordinary work without
+//!   calling `setForegroundAsync`. On Android 13 and later the app must also
+//!   hold POST_NOTIFICATIONS for the progress notification to be shown; the
+//!   download runs without it.
 //! - WorkManager's default initialization (its androidx.startup provider)
 //!   must not be removed, or the app must initialize WorkManager itself in
 //!   `Application.onCreate`, so a process started for the worker can run
